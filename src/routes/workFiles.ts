@@ -10,6 +10,7 @@ import os from 'os';
 import path from 'path';
 import multer from 'multer';
 import { param } from 'express-validator';
+import { config } from '../config';
 import { isValidRequest } from './utils/validate';
 import {
   WorkFileError,
@@ -107,6 +108,27 @@ function bodyOf(req: express.Request): Record<string, unknown> {
   return (req.body || {}) as Record<string, unknown>;
 }
 
+/**
+ * 作品文件写接口权限校验：开启用户验证时仅允许 administrator / user 操作，
+ * 避免 guest 账号改动或上传作品目录文件；只读接口（tree/download/content）不受影响。
+ */
+function requireWorkFileWriteRole(
+  req: express.Request & { user?: { group?: string } },
+  res: express.Response,
+  next: express.NextFunction,
+): void {
+  if (!config.auth) {
+    next();
+    return;
+  }
+  const group = req.user?.group;
+  if (group !== 'administrator' && group !== 'user') {
+    res.status(403).send({ error: '没有权限修改作品文件' });
+    return;
+  }
+  next();
+}
+
 function uploadMiddleware(req: express.Request, res: express.Response, next: express.NextFunction): void {
   upload.array('files', MAX_UPLOAD_FILES)(req, res, (err: unknown) => {
     if (!err) {
@@ -174,6 +196,7 @@ router.get('/:id/content',
 
 // POST /api/files/:id/rename  body: { path, newName }
 router.post('/:id/rename',
+  requireWorkFileWriteRole,
   param('id').isInt(),
   asyncRoute(async (req, res) => {
     if (!isValidRequest(req, res)) return;
@@ -184,6 +207,7 @@ router.post('/:id/rename',
 
 // POST /api/files/:id/mkdir  body: { path: 父目录相对路径, name }
 router.post('/:id/mkdir',
+  requireWorkFileWriteRole,
   param('id').isInt(),
   asyncRoute(async (req, res) => {
     if (!isValidRequest(req, res)) return;
@@ -194,6 +218,7 @@ router.post('/:id/mkdir',
 
 // POST /api/files/:id/move  body: { paths: [], target: 目标目录 }
 router.post('/:id/move',
+  requireWorkFileWriteRole,
   param('id').isInt(),
   asyncRoute(async (req, res) => {
     if (!isValidRequest(req, res)) return;
@@ -204,6 +229,7 @@ router.post('/:id/move',
 
 // POST /api/files/:id/copy  body: { paths: [], target: 目标目录 }
 router.post('/:id/copy',
+  requireWorkFileWriteRole,
   param('id').isInt(),
   asyncRoute(async (req, res) => {
     if (!isValidRequest(req, res)) return;
@@ -214,6 +240,7 @@ router.post('/:id/copy',
 
 // POST /api/files/:id/delete  body: { paths: [], recursive: boolean }
 router.post('/:id/delete',
+  requireWorkFileWriteRole,
   param('id').isInt(),
   asyncRoute(async (req, res) => {
     if (!isValidRequest(req, res)) return;
@@ -224,6 +251,7 @@ router.post('/:id/delete',
 
 // POST /api/files/:id/upload  multipart: path（目标目录）, onConflict（rename|overwrite|error）, files[]（可多选）
 router.post('/:id/upload',
+  requireWorkFileWriteRole,
   param('id').isInt(),
   uploadMiddleware,
   asyncRoute(async (req, res) => {
@@ -253,6 +281,7 @@ router.post('/:id/upload',
 
 // POST /api/files/:id/fix-gbk  body: { paths: []（空=整个作品）, dryRun: boolean }
 router.post('/:id/fix-gbk',
+  requireWorkFileWriteRole,
   param('id').isInt(),
   asyncRoute(async (req, res) => {
     if (!isValidRequest(req, res)) return;
