@@ -222,7 +222,7 @@ router.post('/:id/delete',
   })
 );
 
-// POST /api/files/:id/upload  multipart: path（目标目录）, files[]（可多选）
+// POST /api/files/:id/upload  multipart: path（目标目录）, onConflict（rename|overwrite|error）, files[]（可多选）
 router.post('/:id/upload',
   param('id').isInt(),
   uploadMiddleware,
@@ -240,7 +240,8 @@ router.post('/:id/upload',
     }
 
     try {
-      const result = await uploadWorkFiles(workIdOf(req), bodyOf(req).path, tempFiles);
+      const body = bodyOf(req);
+      const result = await uploadWorkFiles(workIdOf(req), body.path, tempFiles, body.onConflict);
       res.send(result);
     } catch (err) {
       // 目标目录校验失败等情况下 service 还没来得及逐个清理临时文件
