@@ -1,121 +1,41 @@
-# Kikoeta 歌词回写改造方案（适配最新源码）
+# Kikoeta 歌词回写改造方案（基于作品文件接口）
 
-> 背景：上游 `Number178/kikoeru-express` 在 PR #136 的评审中要求「按最新源码重做、补单测与 changelog」，
-> 并指出回写文件应复用现成的文件编辑接口。本文记录这次改造的目标、取舍与接口约定。
+> 背景：上游 `Number178/kikoeru-express` 在 PR #140 的评审中明确指出：
+> 1. `POST /api/media/save-lrc/:id` 是旧时期没有文件接口时的妥协，不再扩展它，也不新增专用回写接口，直接复用现有 `/api/files/:id/*`。
+> 2. 写入位置必须由用户决定，不再强制写入固定子目录 `kikoeta.lrc/` 或 `.kikoeta.lrc` 后缀；外部客户端可提供默认路径，但用户必须能自行修改。
+> 3. 写回的歌词就是普通本地歌词文件，不再新增 `writeback` 歌词类型，也不改动 `db.ts` 扩展状态位。
+> 4. 不再专门为歌词回写新增配置项、16 位密钥及独立鉴权逻辑；如收紧权限，统一加在 `/api/files/:id/*` 上。
 
-## 1. 背景与目标
+## 1. 服务端改动范围
 
-- Kikoeta（音声播放器）在客户端完成 AI 歌词翻译后，希望把歌词直接写回音轨同目录，避免用户手动搬运文件。
-- 旧 PR 基于两年前的 JS 源码实现了独立的 `PUT /api/media/kikoeta-lyrics/:id` 专用接口。
-- 最新源码已重构为 TypeScript（`src/`）、媒体库抽象（本地 / OpenList 远程只读）和通用文件管理（`/api/files/:id/*`），
-  上游希望**不再新增写文件接口**，而是扩展已有歌词保存接口 `POST /api/media/save-lrc/:id`。
+服务端不新增路由、不修改 `save-lrc` / `config` / `db.ts` / `lyric_status`，仅在现有作品文件管理接口 `/api/files/:id/*` 上做两项通用增强：
 
-目标：
+1. **上传冲突策略（`POST /api/files/:id/upload`）**：
+   - 增加可选表单字段 `onConflict`：`rename`（默认，保持旧行为）/ `overwrite`（覆盖同名普通文件，拒绝覆盖目录与符号链接）/ `error`（同名时记入 `errors`，不修改原文件）。
+   - 非法值返回 HTTP 400。
+   - 上传成功后仍沿用 `finalizeChange` 自动重扫 `memo.isContainLyric`、`t_work.lyric_status`（`local`）与 `t_track`，客户端无需额外触发扫描。
+2. **文件写接口角色校验（`src/routes/workFiles.ts`）**：
+   - 开启 `config.auth` 时，7 个写接口（`rename`、`mkdir`、`move`、`copy`、`delete`、`upload`、`fix-gbk`）统一校验 `req.user.group`，仅允许 `user` 与 `administrator`，`guest` 返回 HTTP 403。
+   - `requireWorkFileWriteRole` 置于 `uploadMiddleware` 之前，避免未授权请求先落盘临时文件。
+   - 只读接口（`tree`、`download`、`content`）保持不变。
 
-1. 回写走 `save-lrc`，不新增路由（`test/contract/routes.manifest.json` 不变）。
-2. 默认关闭；管理员在后台显式开启，可选「仅账号验证」或「账号 + 16 位密钥」。站点未开启用户验证时没有账号可校验，强制使用 16 位密钥验证。
-3. 只允许写作品根目录的 `kikoeta.lrc/<源文件名>.kikoeta.lrc`，独占创建、不改写现有歌词；写入后只把作品标记为回传歌词，不改动 AI / 本地字幕标签。
-4. 已有 vtt 保存行为保持兼容。
+## 2. 外部客户端（Kikoeta）接入约定
 
-## 2. 方案取舍
+1. **能力探测**：请求 `GET /api/caniuse?apiName=work_files` 确认 `supported: true`；再请求 `GET /api/files/:id/tree` 检查 `writable: true`（远程只读库直接跳过或提示）。
+2. **路径由用户决定**：在客户端展示目标作品的目录树，允许用户自行选择写入目录与文件名（可预填默认位置如音轨所在目录 + `<音轨名>.lrc`，但必须可改）。
+3. **写入文件**：目标子目录不存在时先调用 `POST /api/files/:id/mkdir`，再调用 `POST /api/files/:id/upload` 上传普通 `.lrc` 文件，按用户意图选择 `onConflict`（`rename` / `overwrite` / `error`）。
+4. **状态同步**：`upload` 响应返回时服务端已完成 `memo`、`lyric_status=local` 与 `t_track` 对账，普通 `.lrc` 可立即被 `query-lrc` / `check-lrc` 匹配。
 
-| 方案 | 结论 | 原因 |
-| --- | --- | --- |
-| 新增专用回写接口（旧 PR） | 放弃 | 上游明确要求复用现成文件编辑能力；新增接口还要重复实现路径校验、本地库判定、错误映射 |
-| 复用 `POST /api/files/:id/upload` | 放弃 | multipart 上传无法表达「音轨同名」语义，冲突时会自动改名，且失败原因难以映射成稳定错误码 |
-| 扩展 `POST /api/media/save-lrc/:id` | 采用 | 已经是「把歌词写进作品目录」的唯一入口，路径/本地库校验现成；只需补原始文本写入与回写规则 |
+## 3. 回退与清理内容
 
-## 3. 接口约定
+- 删除旧回写专用文件：`src/auth/kikoetaWriteback.ts`、`src/filesystem/kikoetaLyrics.ts` 及对应 5 个测试文件。
+- 还原 `src/app.ts`、`src/config.ts`、`src/routes/config.ts`、`src/routes/media.ts`、`src/database/db.ts`、`src/database/schema.ts`、`src/routes/metadata.ts`、`src/filesystem/utils.ts`、`src/filesystem/workScanQueue.ts`、`test/routes/media-lyric.test.ts`、`test/unit/dbMetadata.test.ts` 与 `.ai/knownledge/服务器总体架构.md` 至基线 `3e524e4`。
+- `kikoeru-quasar` 同步撤回设置页「Kikoeta 歌词回写」配置卡片与「回传歌词」标签筛选。
 
-`POST /api/media/save-lrc/:id`（请求体 JSON）：
+## 4. 测试覆盖
 
-| 字段 | 说明 |
-| --- | --- |
-| `writePath` | 作品内相对路径；`normalizeWorkRelPath` 统一校验（拒绝绝对路径、`..`、控制字符） |
-| `lrc` | 编辑页的歌词行数组，仅在 `.vtt` 时使用，由后端序列化为 WebVTT |
-| `content` | 原始歌词文本（UTF-8），`.lrc` / `.kikoeta.lrc` 必填 |
-
-行为矩阵：
-
-| `writePath` 后缀 | 行为 |
-| --- | --- |
-| `.vtt` | 沿用原逻辑：`lrc` 行数组 → WebVTT，覆盖写入 |
-| `.lrc` | `content` 原样写入，覆盖写入 |
-| `kikoeta.lrc/<源文件名>.kikoeta.lrc` | 回写：校验开关/密钥 → 自动创建 `kikoeta.lrc` 文件夹 → 临时文件 + `link()` 独占发布 → 只标记回传歌词 |
-
-回写错误码（响应体 `{ code }`）：
-
-| HTTP | code | 场景 |
-| --- | --- | --- |
-| 404 | `writeback_disabled` | 后台未开启回写 |
-| 401 | `login_required` | 站点开启鉴权但未登录 |
-| 403 | `role_forbidden` | 登录用户不是 `user` / `administrator` |
-| 503 | `writeback_unconfigured` | 要求密钥但后台没设密钥 |
-| 403 | `key_invalid` | `X-Kikoeru-Writeback-Key` 不匹配 |
-| 409 | `lyrics_conflict` | 同名歌词已存在且内容不同 |
-| 404 | `source_unavailable` | 作品目录不存在，或 `kikoeta.lrc` 位置被普通文件占用 |
-| 503 | `directory_unwritable` | 目录只读、磁盘满等 |
-| 400 | `invalid_request` | 路径非法 / 缺 `content` / 文件名超长 |
-| 413 | — | 正文超过全局 5MB body 限制（`entity.too.large`，统一返回纯文本错误对象） |
-
-幂等：同名歌词内容完全相同时返回 200 + `{ result: true, unchanged: true }`，客户端可安全重试。
-
-`kikoeta.lrc` 是回写保留目录：任何首段为 `kikoeta.lrc`、或以 `.kikoeta.lrc` 结尾但不符合上述路径规则的请求一律返回 400，避免被普通 `.lrc` 保存分支接受而绕过开关/密钥校验。
-
-鉴权规则（`checkWritebackAccess`）：
-
-| 站点用户验证 | 回写验证方式 | 要求 |
-| --- | --- | --- |
-| 未开启 | 强制密钥 | 必须配置密钥且请求携带正确 `X-Kikoeru-Writeback-Key`；未配置 503，缺失/错误 403。不存在「无需验证」的分支。 |
-| 开启 | `account` | 登录账号属于 `user` / `administrator`。 |
-| 开启 | `account_and_key` | 账号与密钥必须同时满足；只带密钥未登录返回 401。 |
-
-## 4. 配置与能力探测
-
-`config.json` 新增（由后台写入，不存明文密钥）：
-
-| 字段 | 默认 | 说明 |
-| --- | --- | --- |
-| `kikoetaWritebackEnabled` | `false` | 是否允许外部客户端回写 |
-| `kikoetaWritebackAuth` | `'account'` | `account`＝仅账号；`account_and_key`＝账号 + 密钥；站点未开启用户验证时服务端固定按 `account_and_key` 保存并生效 |
-| `kikoetaWritebackKeyHash` | `''` | 密钥的 sha256（hex），后台只回 `hasKey` |
-
-管理接口：
-
-- `GET /api/config/admin` 返回 `kikoetaWriteback: { enabled, hasKey, authMode }`，并从 `config` 中剔除三个字段；站点未开启用户验证时 `authMode` 固定回 `account_and_key`；
-- `PUT /api/config/admin` 接受 `kikoetaWriteback: { enabled, authMode, key? }`；`key` 留空表示沿用旧密钥；
-  站点未开启用户验证时强制按 `account_and_key` 保存，开启回写但没有任何密钥返回 400；
-  站点开启鉴权且选择 `account_and_key` 时同样必须已有密钥。
-
-客户端探测：`GET /api/config/shared` 的 `sharedConfig.kikoetaWriteback` 返回
-`{ enabled, authentication: 'key' | 'account' | 'account_and_key' }`：站点未开鉴权时恒为 `key`（只校验密钥），
-不额外占用接口；`none` 仅用于兼容未升级的旧服务端。
-
-## 5. 歌词状态与识别
-
-- `t_work.lyric_status` 由固定标签位组成：`ai`、`local`、`writeback`，按 `ai_local_writeback` 顺序用下划线连接；更新单个标签位时保留其它位。
-- 「回传歌词」标签（`writeback`）由作品根目录下是否存在 `kikoeta.lrc` 文件夹推导；扫描时与本地字幕一起用 `updateWorkScanLyricStatus` 一次性更新，避免先后写入互相覆盖。
-- 回写成功后只标记 `writeback`（`updateWorkWritebackLyricStatus`），不改动 `ai` / `local`；AI 标签仍只由翻译任务维护。
-- `isContainLyric` 不再把 `.kikoeta.lrc` 算作本地字幕，避免回写歌词把作品误标为「有本地字幕」。
-- `lyricMatchName` 先剥离 `.kikoeta.lrc` 再匹配音轨名，播放器（`query-lrc` / `check-lrc`）能自动选中回写歌词。
-
-## 6. 测试与覆盖
-
-- `test/unit/kikoetaWriteback.test.ts`：密钥格式/hash/比较、开关与鉴权矩阵（含未开启用户验证时强制密钥、要求密钥时只有密钥没有账号返回 401）、能力探测返回 `key`。
-- `test/unit/kikoetaLyrics.test.ts`：路径规则（`kikoeta.lrc/<源文件名>.kikoeta.lrc`）、写入/幂等/冲突/同名目录/内容字节保真（BOM/CRLF/NUL/emoji）/符号链接逃逸/临时文件清理失败、`isContainLyric` 忽略回写文件、`isContainWritebackLyric` 识别文件夹。
-- `test/routes/media-writeback.test.ts`：未开鉴权站点下强制密钥（未配置 503、缺失/错误 403、正确 200）、404/400/409/413 全链路、保留目录旁路拦截、并发写入、`.vtt`、`.lrc` 兼容。
-- `test/routes/media-writeback-auth.test.ts`：401、账号验证、账号+密钥（503/403/200）、后台密钥必填校验。
-- `test/routes/config-writeback.test.ts`：后台状态返回不泄露 hash、非法提交回滚、密钥只存 hash。
-- `test/unit/dbMetadata.test.ts`：`updateWorkWritebackLyricStatus` / `updateWorkScanLyricStatus` 的标签位组合与保留。
-- 覆盖率（`node --test --experimental-test-coverage` 限定本轮改动文件）：`src/auth/kikoetaWriteback.ts` 行/分支/函数均 100%；`src/filesystem/kikoetaLyrics.ts` 行 100%、函数 100%、分支 91.7%（未覆盖的只剩 `stat` 非 ENOENT 异常重抛等平台分支）。
-
-## 7. 前端（另开 PR）
-
-管理后台的「保存到音轨目录 / 密钥验证」开关由 `kikoeru-quasar` 单独提交（另一个仓库），
-后端只提供上表中的状态与配置字段，不依赖前端补丁文件。
-
-## 8. 未纳入本次改动
-
-- 不做远程媒体库回写（`requireLocalRoot` 直接 501，与现有 `save-lrc` 一致）。
-- 不提供逐作品的回写开关，只保留站点级开关。
-- 不改 `t_translate_task` 流程：回写歌词与本地翻译任务相互独立。
+- `test/routes/workFiles.test.ts`：
+  - 上传普通 `.lrc` 后自动更新 `memo.isContainLyric = true`、`lyric_status = 'local'`、`t_track` 并可被 `GET /api/media/query-lrc/:id/:seq` 匹配；
+  - `onConflict` 的 `rename` / `error` / `overwrite`（含同名目录拒绝覆盖）与非法值 400 校验。
+- `test/routes/workFiles-auth.test.ts`：
+  - 开启 `auth: true` 时，`guest` 可读 `tree`/`content`/`download`，调用全部 7 个写接口均返回 403 且不会写入文件；`user` 与 `administrator` 可正常写入。
